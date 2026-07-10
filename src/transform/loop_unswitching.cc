@@ -147,6 +147,59 @@ public:
 };
 
 /*!
+ * \brief Collect identity-sensitive objects from a condition.
+ *
+ * StructuralEqual can consider two BufferLoad predicates equivalent when their
+ * arithmetic shape matches. Loop unswitching needs the stronger guarantee that
+ * the predicate guards the same underlying runtime values, so matching
+ * BufferLoad nodes must keep their buffer data Vars, and ordinary Vars in the
+ * condition, identical.
+ */
+class ConditionIdentityCollector : public ExprVisitor {
+public:
+  std::vector<Var> vars;
+  std::vector<Var> buffer_data_vars;
+
+  void VisitExpr_(const VarNode *op) final {
+    vars.push_back(GetRef<Var>(op));
+    ExprVisitor::VisitExpr_(op);
+  }
+
+  void VisitExpr_(const BufferLoadNode *op) final {
+    buffer_data_vars.push_back(op->buffer->data);
+    ExprVisitor::VisitExpr_(op);
+  }
+};
+
+bool SameVarIdentityList(const std::vector<Var> &lhs,
+                         const std::vector<Var> &rhs) {
+  if (lhs.size() != rhs.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < lhs.size(); ++i) {
+    if (!lhs[i].same_as(rhs[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool ConditionEquivalent(const PrimExpr &lhs, const PrimExpr &rhs) {
+  if (!StructuralEqual()(lhs, rhs)) {
+    return false;
+  }
+
+  ConditionIdentityCollector lhs_ids;
+  ConditionIdentityCollector rhs_ids;
+  lhs_ids(lhs);
+  rhs_ids(rhs);
+
+  return SameVarIdentityList(lhs_ids.vars, rhs_ids.vars) &&
+         SameVarIdentityList(lhs_ids.buffer_data_vars,
+                             rhs_ids.buffer_data_vars);
+}
+
+/*!
  * \brief Check if a statement contains any CallNode, excluding matching If
  * nodes
  *
@@ -169,7 +222,7 @@ public:
   void VisitStmt_(const IfThenElseNode *op) final {
     // Skip the interior of any if statement with matching condition
     if (excluded_condition.defined() &&
-        StructuralEqual()(op->condition, excluded_condition)) {
+        ConditionEquivalent(op->condition, excluded_condition)) {
       return;
     }
     StmtExprVisitor::VisitStmt_(op);
@@ -415,8 +468,8 @@ public:
   }
 
   Stmt VisitStmt_(const IfThenElseNode *op) final {
-    // Replace if the condition is structurally equal to the hoisted condition
-    if (StructuralEqual()(op->condition, hoisted_condition)) {
+    // Replace if the condition is equivalent to the hoisted condition.
+    if (ConditionEquivalent(op->condition, hoisted_condition)) {
       if (take_then) {
         return VisitStmt(op->then_case);
       } else {
